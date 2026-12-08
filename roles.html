@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Role coverage</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
+<script>
+  (function () {
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
+    function apply() { document.documentElement.setAttribute('data-bs-theme', mq.matches ? 'dark' : 'light'); }
+    apply();
+    if (mq.addEventListener) mq.addEventListener('change', apply);
+  })();
+</script>
+</head>
+<body class="bg-body">
+<div class="container py-4">
+  <h1 class="h3 mb-4">Role coverage</h1>
+  <div class="row g-4">
+    <div class="col-md-6">
+      <label for="oldRoles" class="form-label fw-semibold">Old roles</label>
+      <select id="oldRoles" class="form-select" multiple size="20"></select>
+      <div class="form-text">Hold Ctrl (Cmd on Mac) or Shift to select several roles.</div>
+    </div>
+    <div class="col-md-6">
+      <label for="output" class="form-label fw-semibold">New roles</label>
+      <textarea id="output" class="form-control font-monospace" rows="20" readonly></textarea>
+    </div>
+  </div>
+  <button id="runBtn" type="button" class="btn btn-primary mt-3">Find new roles</button>
+  <div class="mt-4">
+    <label for="gaps" class="form-label fw-semibold">Not covered by new roles</label>
+    <textarea id="gaps" class="form-control font-monospace" rows="12" readonly></textarea>
+  </div>
+</div>
+
+<script>
+// ===========================================================================
+// ROLE DATA
+//
+// A permission rule is { mode: 'all' } | { mode: 'none' } | { mode: 'only', items: [...] }
+//                     | { mode: 'allExcept', items: [...] }
+//
+// Old role: { name, sites: rule, areas: rule, ui: rule, types: rule }
+// New role: { name, site: 'One site', areas: rule, ui: rule, types: rule }
+//           areas: null means not known yet; that part is then not compared.
+//
+// UNIVERSE lists every known value, so 'all' and 'allExcept' can be expanded.
+// Anything not listed is treated as one bucket called "all others".
+// ===========================================================================
+
+const UNIVERSE = {
+  sites: [
+    'About Us', 'Advertise', 'Blogs Site (For Redirect Purposes Only)', 'By', 'Careers', 'Contact',
+    'EdWeek Leaders To Learn From', 'EdWeek Market Brief (To Archive)', 'EdWeek Research Center', 'Education Week',
+    'Events', 'Global', 'Group Subscriptions', 'Help', 'Issue', 'Marketbrief', 'Module Inventory', 'Newsletters',
+    'Policy Terms', 'Pro Access', 'Products', 'Secure Submit', 'Sponsor', 'Temporary Site for Testing A Alias Records',
+    'The State of Teaching', 'Training Site'
+  ],
+  areas: ['Dashboard'],
+  ui:    ['Content Unlock', 'Disable Content Unlock', 'Field Unlock'],
+  types: [
+    'Announcement Banner', 'Article', 'Article Template', 'Attachment', 'Audio', 'Author', 'Collection',
+    'Current Collections', 'Current Issue', 'Current Person', 'Current Section', 'Current Special Report',
+    'Current Sponsor', 'Current Tags', 'Custom', 'Edweek Banner', 'Event', 'Grant Credit', 'Homepage', 'HTML Page',
+    'Image', 'Issue', 'Leader', 'Leader Article', 'MarketBrief Post', 'MB Article', 'MB Opinion Article', 'Module',
+    'Newsletter', 'Newsletter Rendering Endpoint', 'Online Location', 'Opinion Article', 'Page', 'Page Footer',
+    'Photo Gallery', 'Playlist', 'Product', 'Section', 'Special Report', 'Sponsor', 'Sponsor Content Article',
+    'State', 'Tag', 'Top School Jobs', 'Video', 'Visual Tag', 'Wildcard Redirect',
+    'Batch Scripts Profile', 'Page Navigation', 'Pelcro Page', 'Physical Venue Location', 'Site Redirect',
+    'Site Search', 'Term Search Results', 'Vanity URL Redirect',
+    'AP Article', 'AP Image', 'Brightcove Video', 'Getty Image', 'YouTube Video'
+  ]
+};
+
+// The 27 types listed on .Intern, .User and .VEX
+const STANDARD_TYPES = [
+  'Article', 'Attachment', 'Author', 'Collection', 'Event', 'Homepage', 'HTML Page', 'Image', 'Issue',
+  'Leader Article', 'MB Article', 'MB Opinion Article', 'Newsletter', 'Opinion Article', 'Page', 'Playlist',
+  'Product', 'Section', 'Special Report', 'Sponsor Content Article', 'Tag', 'Video',
+  'AP Article', 'AP Image', 'Brightcove Video', 'Getty Image', 'YouTube Video'
+];
+
+const ALL = { mode: 'all' };
+const NO_UNLOCK = { mode: 'allExcept', items: ['Content Unlock', 'Field Unlock'] };
+
+// New roles: every template exists on every one of these sites as ".<Template> - <Site>".
+const NEW_ROLE_SITES = [
+  'About Us', 'Advertise', 'By', 'Careers', 'Contact', 'Education Week', 'EdWeek Leaders To Learn From',
+  'EdWeek Research Center', 'Events', 'Group Subscriptions', 'Help', 'Issue', 'Marketbrief', 'Newsletters',
+  'Policy Terms', 'Pro Access', 'Products', 'Sponsor', 'The State of Teaching'
+];
+
+const NEW_ROLE_TEMPLATES = [
+  { name: 'Admin',     areas: ALL, ui: ALL,       types: ALL },
+  { name: 'Advertise', areas: ALL, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Attachment', 'Page', 'Product', 'Section', 'Current Section', 'Module'] } },
+  { name: 'Blogger',   areas: ALL, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Attachment', 'Author', 'Collection', 'Image', 'Opinion Article', 'Section', 'Video',
+      'YouTube Video', 'Module', 'State', 'Visual Tag'] } },
+  // allowedExtras: an old role without Sponsor Content Article can still use Editor
+  // (EdWeek Event Staff CMS user and Webinar Producer get it as new access).
+  { name: 'Editor',    areas: ALL, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Author', 'Event', 'Image', 'Sponsor Content Article', 'Sponsor'] },
+    allowedExtras: ['Sponsor Content Article'] },
+  { name: 'HR',        areas: ALL, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Author', 'Event', 'Image', 'Page', 'Section', 'Module'] } },
+  { name: 'Intern',    areas: ALL, ui: NO_UNLOCK, types: { mode: 'only', items: STANDARD_TYPES } },
+  { name: 'NL',        areas: ALL, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Image', 'Newsletter', 'Product', 'AP Image', 'Getty Image', 'Module',
+      'Newsletter Rendering Endpoint'] } },
+  { name: 'User',      areas: ALL, ui: NO_UNLOCK, types: { mode: 'only', items: STANDARD_TYPES } },
+  { name: 'VEX',       areas: ALL, ui: NO_UNLOCK, types: { mode: 'only', items: STANDARD_TYPES } },
+  // Created for Grant Development User; exists on all 19 sites.
+  { name: 'Grant',     areas: ALL, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Author', 'Collection', 'Event', 'Grant Credit', 'Image', 'Leader',
+      'Leader Article', 'Module', 'Opinion Article', 'Page', 'Product', 'Section', 'Special Report', 'State', 'Tag',
+      'Video', 'YouTube Video'] } },
+  // Created for the two GOS old roles: all types of Marketing or GOS Team User plus Current Section from
+  // GOS Staff. Exists only on the 15 sites those roles use (Global is not one of NEW_ROLE_SITES).
+  // extrasOkFor: these old roles may use it even though it grants types they don't have.
+  { name: 'GOS',       areas: ALL, ui: NO_UNLOCK,
+    onlySites: ['About Us', 'Advertise', 'Contact', 'EdWeek Leaders To Learn From', 'EdWeek Research Center',
+      'Education Week', 'Events', 'Global', 'Group Subscriptions', 'Help', 'Marketbrief', 'Newsletters', 'Policy Terms',
+      'Products', 'Sponsor'],
+    extrasOkFor: ['GOS Staff', 'Marketing or GOS Team User'],
+    types: { mode: 'only', items: ['Article', 'Attachment', 'Author', 'Collection', 'Current Section', 'Event',
+      'Grant Credit', 'Homepage', 'Image', 'Module', 'Opinion Article', 'Page', 'Product', 'Section', 'Sponsor',
+      'Sponsor Content Article', 'State', 'Tag', 'Top School Jobs', 'Video', 'Visual Tag', 'AP Article', 'AP Image',
+      'YouTube Video'] } },
+  // Created for Education Week Media User; exists on all 19 sites.
+  { name: 'Media',     areas: ALL, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Collection', 'Image', 'Video', 'Getty Image', 'AP Image', 'YouTube Video'] } },
+  { name: 'Video',     areas: ALL, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Image', 'Tag', 'Video'] } },
+  // New add-on template: only the types no other role can supply. It is assigned on top of
+  // other roles, and only to people whose old role fits the Video template (see addOnTo).
+  // Ordered by impact; delete from the end to make the role smaller.
+  // Two CMS role names differ from the pattern; roleNames maps site -> actual role name.
+  { name: 'EPE', addOnTo: 'Video', areas: ALL, ui: NO_UNLOCK,
+    roleNames: { 'Group Subscriptions': '.EPE - Group Subscfription' },
+    types: { mode: 'only', items: ['Grant Credit', 'Special Report', 'YouTube Video', 'Leader Article', 'Photo Gallery',
+      'Playlist', 'AP Article', 'AP Image', 'State', 'Edweek Banner', 'Leader', 'Product', 'MB Article', 'Homepage',
+      'Sponsor'] } }
+];
+
+// Templates used only when no other template can cover what is left.
+const LAST_RESORT_TEMPLATES = ['HR'];
+
+// allowedExtras: types of the template an old role may lack and still use it (it gets them as new access).
+// addOnTo: an add-on role. All its types are new access by design, so it is offered only where the
+// named base template fits the old role; it then adds whatever of its types the old role has.
+// onlySites: a template that exists on fewer sites than NEW_ROLE_SITES.
+const NEW_ROLES = NEW_ROLE_TEMPLATES.flatMap(t => (t.onlySites || NEW_ROLE_SITES).map(site => ({
+  name: (t.roleNames && t.roleNames[site]) || `.${t.name} - ${site}`, template: t.name, site, areas: t.areas, ui: t.ui,
+  types: t.types, allowedExtras: t.allowedExtras || [], addOnTo: t.addOnTo || null, extrasOkFor: t.extrasOkFor || []
+})));
+
+
+// Old roles from the CMS. A role with no sites yet is skipped and reported in the output.
+const DASHBOARD = { mode: 'only', items: ['Dashboard'] };
+const BLOGGER_TYPES = ['Attachment', 'Author', 'Collection', 'Image', 'Module', 'Opinion Article', 'Section',
+  'State', 'Video', 'Visual Tag', 'YouTube Video'];
+const NL_SITES = { mode: 'only', items: ['EdWeek Leaders To Learn From', 'Education Week', 'Newsletters'] };
+const NO_ANNOUNCEMENT = { mode: 'allExcept', items: ['Announcement Banner'] };
+const SUPERUSER_EXCLUDED_TYPES = { mode: 'allExcept', items: ['Current Collections', 'Current Issue', 'Current Person',
+  'Current Section', 'Current Special Report', 'Current Sponsor', 'Current Tags', 'Custom',
+  'Newsletter Rendering Endpoint', 'Online Location', 'Page Footer', 'Wildcard Redirect'] };
+const TODO = { sites: { mode: 'only', items: [] }, areas: ALL, ui: ALL, types: { mode: 'only', items: [] } };
+
+const OLD_ROLES = [
+  { name: 'Advertise Staff',
+    sites: { mode: 'only', items: ['Advertise'] }, areas: ALL, ui: ALL,
+    types: { mode: 'only', items: ['Section', 'Module', 'Current Section', 'Attachment', 'Article', 'Page', 'Product'] } },
+
+  { name: 'Blogger - Angela Duckworth User',
+    sites: { mode: 'only', items: ['Education Week'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: BLOGGER_TYPES } },
+
+  { name: 'Blogger - Larry Ferlazzo User',
+    sites: { mode: 'only', items: ['Education Week'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: BLOGGER_TYPES } },
+
+  { name: 'Blogger - Peter DeWitt User',
+    sites: { mode: 'only', items: ['Education Week'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: BLOGGER_TYPES } },
+
+  { name: 'Blogger - Rick Hess User',
+    sites: { mode: 'only', items: ['Education Week'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: BLOGGER_TYPES } },
+
+  { name: 'DigNews (With Default Templates)', // Developer: Only Html Toggle (not compared)
+    sites: ALL, areas: ALL, ui: ALL, types: ALL },
+
+  { name: 'Education Week and NL User',
+    sites: { mode: 'only', items: ['EdWeek Leaders To Learn From', 'Education Week', 'Newsletters'] },
+    areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Attachment', 'Author', 'Collection', 'Event', 'Grant Credit', 'Image',
+      'Module', 'Opinion Article', 'Page', 'Section', 'Special Report', 'State', 'Tag', 'Video', 'Visual Tag',
+      'Photo Gallery', 'Playlist', 'AP Article', 'AP Image', 'YouTube Video', 'Edweek Banner', 'Leader Article',
+      'Leader', 'Newsletter', 'MarketBrief Post'] } },
+
+  { name: 'Education Week Media User',
+    sites: { mode: 'only', items: ['Education Week'] }, areas: ALL, ui: ALL,
+    types: { mode: 'only', items: ['Article', 'Collection', 'Image', 'AP Image', 'Getty Image', 'Video', 'YouTube Video'] } },
+
+  { name: 'Education Week User',
+    sites: { mode: 'only', items: ['EdWeek Leaders To Learn From', 'Education Week', 'The State of Teaching'] },
+    areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Attachment', 'Author', 'Collection', 'Event', 'Grant Credit', 'Image',
+      'Module', 'Opinion Article', 'Page', 'Section', 'Special Report', 'State', 'Tag', 'Video', 'Visual Tag',
+      'Photo Gallery', 'Playlist', 'AP Article', 'AP Image', 'YouTube Video', 'Edweek Banner', 'Leader Article',
+      'Leader'] } },
+
+  { name: 'Education Week User - Opinion',
+    sites: { mode: 'only', items: ['Education Week'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Attachment', 'Author', 'Collection', 'Event', 'Grant Credit', 'Image',
+      'Module', 'Opinion Article', 'Page', 'Section', 'Special Report', 'State', 'Tag', 'Video', 'Visual Tag',
+      'Photo Gallery', 'Playlist', 'AP Article', 'AP Image', 'YouTube Video', 'Edweek Banner'] } },
+
+  { name: 'Education Week User - Opinion - Simplified & Publish Removed',
+    sites: { mode: 'only', items: ['EdWeek Leaders To Learn From', 'Education Week'] },
+    areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Attachment', 'Author', 'Collection', 'Grant Credit', 'Image', 'Module',
+      'Opinion Article', 'Section', 'Special Report', 'State', 'Tag', 'Video', 'Visual Tag', 'Photo Gallery',
+      'Playlist', 'AP Article', 'AP Image', 'YouTube Video', 'Edweek Banner', 'Leader Article'] } },
+
+  { name: 'EdWeek Event Staff CMS user',
+    sites: { mode: 'only', items: ['Education Week', 'Events'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Event', 'Image', 'Author', 'Sponsor'] } },
+
+  { name: 'EdWeek Intern',
+    sites: { mode: 'only', items: ['Education Week', 'Issue'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Attachment', 'Author', 'Collection', 'Event', 'Grant Credit', 'Image',
+      'Module', 'Opinion Article', 'Page', 'Section', 'Special Report', 'State', 'Tag', 'Video', 'Visual Tag',
+      'Photo Gallery', 'Playlist', 'Edweek Banner', 'Leader Article', 'Leader', 'Issue'] } },
+
+  { name: 'EdWeek Newsletter Producer',
+    sites: { mode: 'only', items: ['Advertise', 'Module Inventory', 'Newsletters', 'Products'] }, areas: ALL, ui: ALL,
+    types: { mode: 'only', items: ['Newsletter', 'Newsletter Rendering Endpoint', 'Image', 'Product', 'Module',
+      'AP Image', 'Getty Image'] } },
+
+  { name: 'EdWeek Video Staff',
+    sites: { mode: 'only', items: ['Education Week'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Image', 'Video', 'Tag'] } },
+
+  { name: 'Export Test Role',
+    sites: ALL, areas: ALL, ui: ALL, types: ALL },
+
+  { name: 'GOS Staff',
+    sites: { mode: 'only', items: ['Group Subscriptions'] }, areas: ALL, ui: ALL,
+    types: { mode: 'only', items: ['Section', 'Module', 'Current Section', 'Page'] } },
+
+  { name: 'Grant Development User',
+    sites: { mode: 'only', items: ['About Us', 'Advertise', 'By', 'Careers', 'Contact', 'EdWeek Leaders To Learn From',
+      'EdWeek Research Center', 'Education Week', 'Events', 'Group Subscriptions', 'Help', 'Issue', 'Marketbrief',
+      'Newsletters', 'Policy Terms', 'Products', 'Sponsor'] },
+    areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Tag', 'Section', 'Author', 'Image', 'Leader', 'Module', 'Grant Credit',
+      'State', 'Collection', 'Video', 'Product', 'YouTube Video', 'Leader Article', 'Opinion Article', 'Event',
+      'Special Report', 'Page'] } },
+
+  { name: 'HR Dept User',
+    sites: { mode: 'only', items: ['About Us', 'Careers', 'Education Week'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Section', 'Author', 'Image', 'Module', 'Event', 'Page'] } },
+
+  { name: 'Librarian (Admin)',
+    sites: ALL, areas: ALL, ui: ALL, types: ALL },
+
+  { name: 'Marketing or GOS Team User',
+    sites: { mode: 'only', items: ['About Us', 'Advertise', 'Contact', 'EdWeek Leaders To Learn From',
+      'EdWeek Research Center', 'Education Week', 'Events', 'Global', 'Group Subscriptions', 'Help', 'Marketbrief',
+      'Newsletters', 'Policy Terms', 'Products', 'Sponsor'] },
+    areas: DASHBOARD, ui: { mode: 'none' },
+    types: { mode: 'only', items: ['Article', 'Tag', 'Section', 'Author', 'Image', 'Module', 'Grant Credit', 'State',
+      'Collection', 'Page', 'Video', 'Product', 'YouTube Video', 'AP Article', 'AP Image', 'Event', 'Attachment',
+      'Opinion Article', 'Top School Jobs', 'Homepage', 'Sponsor Content Article', 'Sponsor', 'Visual Tag'] } },
+
+
+  { name: 'Marketing Team User With Default Templates',
+    sites: { mode: 'allExcept', items: ['Blogs Site (For Redirect Purposes Only)', 'By', 'Careers',
+      'EdWeek Market Brief (To Archive)', 'Issue', 'Module Inventory', 'Secure Submit',
+      'Temporary Site for Testing A Alias Records', 'Training Site'] },
+    areas: { mode: 'none' }, ui: { mode: 'none' },
+    types: { mode: 'allExcept', items: ['Announcement Banner', 'Article Template', 'Audio', 'Current Collections',
+      'Current Issue', 'Current Person', 'Current Section', 'Current Special Report', 'Current Sponsor',
+      'Current Tags', 'Custom', 'Edweek Banner', 'Getty Image', 'HTML Page', 'Issue', 'Leader', 'Leader Article',
+      'MarketBrief Post', 'Newsletter', 'Newsletter Rendering Endpoint', 'Online Location', 'Page Footer',
+      'Page Navigation', 'Pelcro Page', 'Photo Gallery', 'Physical Venue Location', 'Playlist', 'Site Redirect',
+      'Site Search', 'Special Report', 'Term Search Results', 'Vanity URL Redirect', 'Wildcard Redirect'] } },
+
+
+  { name: 'MB role in the making',
+    sites: { mode: 'only', items: ['Marketbrief'] }, areas: DASHBOARD,
+    ui: { mode: 'allExcept', items: ['Content Unlock', 'Disable Content Unlock', 'Field Unlock'] },
+    types: { mode: 'only', items: ['Getty Image', 'YouTube Video', 'Attachment', 'Author', 'Collection', 'Event',
+      'Grant Credit', 'Image', 'Module', 'Page', 'Section', 'Video', 'Visual Tag', 'Photo Gallery', 'Playlist',
+      'Article', 'Leader Article', 'Opinion Article', 'MarketBrief Post', 'Homepage', 'Sponsor', 'MB Article',
+      'Tag'] } },
+
+
+  { name: 'Multisite Superuser', // Developer: Only Html Toggle (not compared)
+    sites: { mode: 'only', items: ['About Us', 'Advertise', 'By', 'Careers', 'Contact', 'EdWeek Leaders To Learn From',
+      'EdWeek Market Brief (To Archive)', 'EdWeek Research Center', 'Education Week', 'Events', 'Global',
+      'Group Subscriptions', 'Help', 'Issue', 'Marketbrief', 'Module Inventory', 'Newsletters', 'Policy Terms',
+      'Products', 'Sponsor', 'The State of Teaching'] },
+    areas: ALL, ui: { mode: 'none' }, types: SUPERUSER_EXCLUDED_TYPES },
+
+
+  { name: 'NL User - Curriculum Matters',
+    sites: NL_SITES, areas: DASHBOARD, ui: { mode: 'none' }, types: NO_ANNOUNCEMENT },
+
+
+  { name: 'NL User - EdWeek Update', // Developer: All (not compared)
+    sites: NL_SITES, areas: DASHBOARD, ui: ALL, types: NO_ANNOUNCEMENT },
+
+
+  { name: 'NL User - Teacher Update',
+    sites: NL_SITES, areas: DASHBOARD, ui: { mode: 'none' }, types: NO_ANNOUNCEMENT },
+
+
+  { name: 'NL User - Tech Leader',
+    sites: NL_SITES, areas: DASHBOARD, ui: { mode: 'none' }, types: NO_ANNOUNCEMENT },
+
+
+  { name: 'NL User - Top Stories',
+    sites: NL_SITES, areas: DASHBOARD, ui: { mode: 'none' }, types: NO_ANNOUNCEMENT },
+
+
+  { name: 'PSD Developer', // Developer: All (not compared)
+    sites: ALL, areas: ALL, ui: ALL, types: ALL },
+
+
+  { name: 'Research Center User',
+    sites: { mode: 'only', items: ['EdWeek Research Center', 'Education Week'] }, areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Tag', 'Section', 'Author', 'Image', 'Module', 'Grant Credit', 'State',
+      'Collection', 'Video', 'Product', 'YouTube Video', 'Opinion Article', 'Event', 'Special Report', 'Visual Tag',
+      'Page', 'Attachment'] } },
+
+
+  { name: 'Social User (Multisite Superuser)',
+    sites: { mode: 'only', items: ['About Us', 'By', 'Careers', 'Contact', 'EdWeek Leaders To Learn From',
+      'EdWeek Market Brief (To Archive)', 'EdWeek Research Center', 'Education Week', 'Global', 'Group Subscriptions',
+      'Help', 'Marketbrief', 'Module Inventory', 'Newsletters', 'Policy Terms', 'Products', 'Sponsor',
+      'The State of Teaching'] },
+    areas: ALL, ui: { mode: 'none' }, types: SUPERUSER_EXCLUDED_TYPES },
+
+
+  { name: 'VEX - Education Week Visual User',
+    sites: { mode: 'only', items: ['About Us', 'Advertise', 'EdWeek Leaders To Learn From', 'Education Week', 'Events',
+      'Marketbrief', 'The State of Teaching'] },
+    areas: DASHBOARD, ui: NO_UNLOCK,
+    types: { mode: 'only', items: ['Article', 'Attachment', 'Author', 'Collection', 'Event', 'Grant Credit', 'Image',
+      'Module', 'Opinion Article', 'Page', 'Section', 'Special Report', 'State', 'Tag', 'Video', 'Visual Tag',
+      'Photo Gallery', 'Playlist', 'AP Article', 'AP Image', 'YouTube Video', 'Leader Article', 'MB Article',
+      'MB Opinion Article'] } },
+
+  { name: 'Webinar Producer',
+    sites: { mode: 'only', items: ['Education Week', 'Events'] }, areas: DASHBOARD, ui: { mode: 'none' },
+    types: { mode: 'only', items: ['Tag', 'Section', 'Author', 'Image', 'Module', 'Grant Credit', 'Event', 'Sponsor'] } }
+];
+
+// ===========================================================================
+
+// Parts of a role that are compared. Areas and UI are kept in the data but ignored.
+// To compare them again, add back { key: 'areas', label: 'Area' } and { key: 'ui', label: 'UI' }.
+const DIMENSIONS = [
+  { key: 'types', label: 'Type' }
+];
+
+const $ = id => document.getElementById(id);
+const clean = s => String(s).trim().replace(/\s+/g, ' ');
+const keyOf = s => clean(s).toLowerCase();
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const csvCell = s => /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+
+// Expand a rule into a list of values from a universe; '*' stands for "all others".
+function expand(rule, universe) {
+  const all = [...universe.map(clean), '*'];
+  if (!rule || rule.mode === 'all') return all;
+  const items = (rule.items || []).map(clean);
+  if (rule.mode === 'none') return [];
+  if (rule.mode === 'only') return items;
+  if (rule.mode === 'allExcept') { const ex = new Set(items.map(keyOf)); return all.filter(x => !ex.has(keyOf(x))); }
+  throw new Error('Unknown rule mode: ' + rule.mode);
+}
+
+// A role's permissions on one site as a set of "Dimension: value" strings.
+function permissionSet(role) {
+  const ops = new Set();
+  DIMENSIONS.forEach(d => role[d.key] !== null && expand(role[d.key], UNIVERSE[d.key]).forEach(v => {
+    const label = v === '*' ? (UNIVERSE[d.key].length ? 'all others' : 'all') : v;
+    ops.add(`${d.label}: ${label}`);
+  }));
+  return ops;
+}
+
+function describeRule(rule) {
+  if (!rule || rule.mode === 'all') return 'All';
+  const items = (rule.items || []).join(', ');
+  return rule.mode === 'only' ? `Only ${items}` : `All except ${items}`;
+}
+
+const oldRoles = OLD_ROLES.map((r, i) => {
+  const ops = permissionSet(r);
+  const siteNames = expand(r.sites, UNIVERSE.sites).filter(s => s !== '*');
+  return { id: i, name: r.name, sites: siteNames.map(s => ({ key: keyOf(s), name: s, ops })) };
+});
+
+const newRoles = NEW_ROLES.map((r, i) => ({
+  id: i, name: r.name, site: clean(r.site), siteKey: keyOf(r.site),
+  template: r.template || r.name.replace(/\s+-\s+.*$/, ''), src: r, ops: permissionSet(r),
+  lastResort: LAST_RESORT_TEMPLATES.includes(r.template),
+  extraOkOps: new Set((r.allowedExtras || []).map(x => `Type: ${clean(x)}`)),
+  addOnTo: r.addOnTo, extrasOkFor: r.extrasOkFor
+}));
+
+function unionOps(list) { const u = new Set(); list.forEach(r => r.ops.forEach(o => u.add(o))); return u; }
+
+// Greedy set cover, then drop any chosen role the others make redundant.
+function plan(required, candidates, allowExtra, oldRoleName) {
+  const fits = c => (c.extrasOkFor && c.extrasOkFor.includes(oldRoleName)) || [...c.ops].every(o => required.has(o) || (c.extraOkOps && c.extraOkOps.has(o)));
+  const pool = allowExtra ? candidates
+    : candidates.filter(c => c.addOnTo
+        ? candidates.some(b => b.template === c.addOnTo && fits(b))
+        : fits(c));
+  const chosen = [], covered = new Set(), granted = new Set();
+  for (;;) {
+    // Regular templates first; last-resort templates only when no regular one adds anything.
+    let best = null, bestScore = -1, bestGain = 0, bestTier = 2;
+    for (const c of pool) {
+      if (chosen.includes(c)) continue;
+      const tier = c.lastResort ? 1 : 0;
+      if (tier > bestTier) continue;
+      let gain = 0, extra = 0;
+      c.ops.forEach(o => {
+        if (required.has(o)) { if (!covered.has(o)) gain++; }
+        else if (!granted.has(o)) extra++;
+      });
+      if (!gain) continue;
+      const score = gain / (1 + extra) + (c.copy ? 0 : 0.001); // prefer a role that already exists on the site
+      if (tier < bestTier || score > bestScore || (score === bestScore && gain > bestGain)) {
+        best = c; bestScore = score; bestGain = gain; bestTier = tier;
+      }
+    }
+    if (!best) break;
+    chosen.push(best);
+    best.ops.forEach(o => { granted.add(o); if (required.has(o)) covered.add(o); });
+  }
+  // Drop redundant roles, trying last-resort ones first.
+  const order = chosen.slice().sort((a, b) => (b.lastResort ? 1 : 0) - (a.lastResort ? 1 : 0));
+  for (const r of order) {
+    const rest = unionOps(chosen.filter(c => c !== r));
+    if ([...covered].every(o => rest.has(o))) chosen.splice(chosen.indexOf(r), 1);
+  }
+  const g = unionOps(chosen);
+  return {
+    chosen,
+    covered: [...required].filter(o => g.has(o)),
+    missing: [...required].filter(o => !g.has(o)),
+    extra: [...g].filter(o => !required.has(o))
+  };
+}
+
+// Pick the new roles that cover the selected old roles as much as possible
+// without granting anything the old role didn’t have on that site.
+function coveringRoles(selectedOldRoles) {
+  const names = new Set();
+  selectedOldRoles.forEach(role => role.sites.forEach(site => {
+    const candidates = newRoles.filter(r => r.siteKey === site.key);
+    plan(site.ops, candidates, false, role.name).chosen.forEach(r => names.add(r.name));
+  }));
+  return [...names].sort((a, b) => a.localeCompare(b));
+}
+
+// What the chosen new roles leave out, per old role. Sites with the same gap are grouped.
+function uncovered(selectedOldRoles) {
+  const lines = [];
+  selectedOldRoles.filter(r => r.sites.length).forEach(role => {
+    const groups = new Map();
+    role.sites.forEach(site => {
+      const candidates = newRoles.filter(r => r.siteKey === site.key);
+      const key = candidates.length
+        ? plan(site.ops, candidates, false, role.name).missing.map(o => o.replace(/^[^:]+: /, '')).join(', ')
+        : 'no new roles exist for this site';
+      if (!key) return;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(site.name);
+    });
+    lines.push(role.name);
+    if (!groups.size) lines.push('  Fully covered');
+    groups.forEach((sites, gap) => lines.push(`  ${sites.join(', ')}: ${gap}`));
+    lines.push('');
+  });
+  return lines.join('\n').trim();
+}
+
+$('oldRoles').innerHTML = oldRoles
+  .map(r => `<option value="${r.id}">${esc(r.name)}</option>`).join('');
+
+$('runBtn').addEventListener('click', () => {
+  const ids = [...$('oldRoles').selectedOptions].map(o => Number(o.value));
+  if (!ids.length) { $('output').value = 'Select at least one old role.'; $('gaps').value = ''; return; }
+  const picked = oldRoles.filter(r => ids.includes(r.id));
+  const empty = picked.filter(r => !r.sites.length).map(r => `# ${r.name}: permissions not filled in yet`);
+  const names = coveringRoles(picked);
+  const lines = [...names, ...(names.length && empty.length ? [''] : []), ...empty];
+  $('output').value = lines.length ? lines.join('\n') : 'No new role fits the selected old roles.';
+  $('gaps').value = uncovered(picked);
+});
+</script>
+</body>
+</html>
